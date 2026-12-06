@@ -21,9 +21,14 @@ std::optional<Route> RouteEngine::calculate(
     }
 
     using QueueEntry = std::pair<double, std::string>;
+    struct PreviousStep {
+        std::string node;
+        double edgeDistance;
+    };
+
     std::priority_queue<QueueEntry, std::vector<QueueEntry>, std::greater<>> frontier;
     std::unordered_map<std::string, double> distances;
-    std::unordered_map<std::string, std::string> previous;
+    std::unordered_map<std::string, PreviousStep> previous;
     distances[start] = 0.0;
     frontier.emplace(0.0, start);
 
@@ -45,7 +50,7 @@ std::optional<Route> RouteEngine::calculate(
             const double candidate = distance + edge.distance;
             if (!distances.contains(edge.destination) || candidate < distances[edge.destination]) {
                 distances[edge.destination] = candidate;
-                previous[edge.destination] = node;
+                previous[edge.destination] = {node, edge.distance};
                 frontier.emplace(candidate, edge.destination);
             }
         }
@@ -55,21 +60,20 @@ std::optional<Route> RouteEngine::calculate(
         return std::nullopt;
     }
 
-    Route route{{}, {}, distances[destination]};
-    for (std::string node = destination;; node = previous.at(node)) {
+    Route route{{}, {}, 0.0};
+    for (std::string node = destination;;) {
         route.nodes.push_back(node);
         if (node == start) {
             break;
         }
+        const auto& step = previous.at(node);
+        route.edgeDistances.push_back(step.edgeDistance);
+        node = step.node;
     }
     std::reverse(route.nodes.begin(), route.nodes.end());
-    for (std::size_t index = 1; index < route.nodes.size(); ++index) {
-        for (const auto& edge : graph.getNeighbors(route.nodes[index - 1])) {
-            if (edge.destination == route.nodes[index]) {
-                route.edgeDistances.push_back(edge.distance);
-                break;
-            }
-        }
+    std::reverse(route.edgeDistances.begin(), route.edgeDistances.end());
+    for (const double edgeDistance : route.edgeDistances) {
+        route.distance += edgeDistance;
     }
     return route;
 }

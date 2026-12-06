@@ -57,6 +57,43 @@ std::vector<std::string> routeBlocks(const Route& route) {
     return result;
 }
 
+bool routeContainsBlock(
+    const std::vector<std::string>& nodes,
+    const std::string& block
+) {
+    for (std::size_t index = 1; index < nodes.size(); ++index) {
+        if (nodes[index - 1] + "->" + nodes[index] == block) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+std::unordered_set<std::string> unavailableEdgesForTrain(
+    const ScenarioConfig& scenario,
+    const ReservationManager& reservations,
+    int trainId,
+    const std::string& additionalBlockedEdge = {}
+) {
+    std::unordered_set<std::string> unavailableEdges(
+        scenario.blockedBlocks.begin(),
+        scenario.blockedBlocks.end()
+    );
+
+    for (const auto& [block, owner] : reservations.snapshot()) {
+        if (owner != trainId) {
+            unavailableEdges.insert(block);
+        }
+    }
+
+    if (!additionalBlockedEdge.empty()) {
+        unavailableEdges.insert(additionalBlockedEdge);
+    }
+
+    return unavailableEdges;
+}
+
 } // namespace
 
 int SimulationEngine::run(
@@ -158,14 +195,64 @@ int SimulationEngine::run(
         );
     }
 
+    if (!scenario.runtimeObstructionBlock.empty()) {
+        if (scenario.runtimeObstructionTriggerTick < 0) {
+            throw std::invalid_argument(
+                "Runtime obstruction trigger tick must be non-negative"
+            );
+        }
+
+        const bool obstructionTrackExists = std::any_of(
+            scenario.tracks.begin(),
+            scenario.tracks.end(),
+            [&](const ScenarioTrack& track) {
+                return track.from + "->" + track.to ==
+                    scenario.runtimeObstructionBlock;
+            }
+        );
+        if (!obstructionTrackExists) {
+            throw std::invalid_argument(
+                "Runtime obstruction references an unknown track: " +
+                scenario.runtimeObstructionBlock
+            );
+        }
+
+        for (const int affectedTrainId :
+             scenario.runtimeObstructionAffectedTrainIds) {
+            const bool trainExists = std::any_of(
+                scenario.trains.begin(),
+                scenario.trains.end(),
+                [affectedTrainId](const ScenarioTrain& train) {
+                    return train.id == affectedTrainId;
+                }
+            );
+            if (!trainExists) {
+                throw std::invalid_argument(
+                    "Runtime obstruction references an unknown affected train"
+                );
+            }
+        }
+    }
+
     // ---------------------------------------------------------
     // 4. Create trains and calculate their initial routes
     // ---------------------------------------------------------
 
     std::vector<std::unique_ptr<Train>> trains;
     std::vector<Route> routesForTrains;
+    std::unordered_set<int> trainIds;
+    const std::unordered_set<std::string> staticBlockedEdges(
+        scenario.blockedBlocks.begin(),
+        scenario.blockedBlocks.end()
+    );
 
     for (const auto& config : scenario.trains) {
+        if (!trainIds.insert(config.id).second) {
+            throw std::invalid_argument(
+                "Train IDs must be unique within a scenario"
+            );
+        }
+
         auto train = std::make_unique<Train>(
             config.id,
             config.start,
@@ -175,7 +262,9 @@ int SimulationEngine::run(
 
         const auto route = routes.calculate(
             config.start,
-            config.destination
+            config.destination,
+            {},
+            staticBlockedEdges
         );
 
         if (!route) {
@@ -190,81 +279,51 @@ int SimulationEngine::run(
         trains.push_back(std::move(train));
     }
 
-    const auto firstRoute = routesForTrains.front();
-
     // ---------------------------------------------------------
-    // 5. Reserve the first train's route
+    // 5. Reserve routes in deterministic scenario order
     // ---------------------------------------------------------
 
-    if (!interlocking.authorize(
-            trains.front()->getId(),
-            routeBlocks(firstRoute))) {
+    std::vector<bool> routeAuthorized(trains.size(), false);
+
+    for (std::size_t index = 0; index < trains.size(); ++index) {
+        const int trainId = trains[index]->getId();
+        if (interlocking.authorize(
+                trainId,
+                routeBlocks(routesForTrains[index]))) {
+            routeAuthorized[index] = true;
+            metrics.recordSuccessfulReservation();
+            continue;
+        }
 
         metrics.recordFailedReservation();
+        metrics.recordBlockedRouteAttempt();
 
-    } else {
-        metrics.recordSuccessfulReservation();
-    }
-
-    // ---------------------------------------------------------
-    // 6. Calculate an alternative route for the second train
-    // ---------------------------------------------------------
-
-    std::optional<Route> secondRoute;
-
-    if (trains.size() > 1) {
-        const auto preferredSecondRoute = routes.calculate(
-            scenario.trains[1].start,
-            scenario.trains[1].destination
+        const auto unavailableEdges = unavailableEdgesForTrain(
+            scenario,
+            reservations,
+            trainId
         );
-
-        secondRoute = routes.calculate(
-            scenario.trains[1].start,
-            scenario.trains[1].destination,
+        const auto alternateRoute = routes.calculate(
+            trains[index]->getCurrentNode(),
+            trains[index]->getDestination(),
             {},
-            {"A->B"}
+            unavailableEdges
         );
 
-        if (preferredSecondRoute &&
-            !interlocking.authorize(
-                trains[1]->getId(),
-                routeBlocks(*preferredSecondRoute))) {
-
-            metrics.recordFailedReservation();
-            metrics.recordBlockedRouteAttempt();
-        }
-
-        if (!secondRoute ||
-            !interlocking.authorize(
-                trains[1]->getId(),
-                routeBlocks(*secondRoute))) {
-
-            metrics.recordFailedReservation();
-
-        } else {
-            trains[1]->replaceRemainingRoute(*secondRoute);
-
+        if (alternateRoute &&
+            interlocking.authorize(
+                trainId,
+                routeBlocks(*alternateRoute))) {
+            trains[index]->replaceRemainingRoute(*alternateRoute);
+            routesForTrains[index] = *alternateRoute;
+            routeAuthorized[index] = true;
             metrics.recordSuccessfulReservation();
-
-            routesForTrains[1] = *secondRoute;
+        } else {
+            metrics.recordFailedReservation();
         }
     }
 
-    // Reserve routes for any additional trains.
-    for (std::size_t index = 2;
-         index < trains.size();
-         ++index) {
-
-        if (!interlocking.authorize(
-                trains[index]->getId(),
-                routeBlocks(routesForTrains[index]))) {
-
-            metrics.recordFailedReservation();
-
-        } else {
-            metrics.recordSuccessfulReservation();
-        }
-    }
+    const auto firstRoute = routesForTrains.front();
 
     metrics.setTotalTrains(
         static_cast<int>(trains.size())
@@ -297,12 +356,12 @@ int SimulationEngine::run(
         routeText(firstRoute)
     );
 
-    if (secondRoute) {
+    for (std::size_t index = 1; index < trains.size(); ++index) {
         logger.route(
             "Train " +
-            std::to_string(trains[1]->getId()) +
-            " rerouted: " +
-            routeText(*secondRoute)
+            std::to_string(trains[index]->getId()) +
+            " route: " +
+            routeText(routesForTrains[index])
         );
     }
 
@@ -470,10 +529,10 @@ int SimulationEngine::run(
         trains.size(),
         true
     );
-
-    bool runtimeRerouted = false;
-
-    bool train2Complete = trains.size() < 2;
+    std::vector<bool> needsReroute(trains.size(), false);
+    std::vector<bool> reroutedForObstruction(trains.size(), false);
+    bool runtimeObstructionApplied =
+        scenario.runtimeObstructionBlock.empty();
 
     int executedTicks = 0;
 
@@ -492,202 +551,220 @@ int SimulationEngine::run(
            );
          ++executedTicks) {
 
-        // -----------------------------------------------------
-        // 10. Run a single-train scenario
-        // -----------------------------------------------------
+        if (!runtimeObstructionApplied &&
+            executedTicks >= scenario.runtimeObstructionTriggerTick) {
+            blocks.setBlocked(scenario.runtimeObstructionBlock, true);
+            runtimeObstructionApplied = true;
 
-        if (trains.size() == 1 &&
-            trainActive[0] &&
-            trains[0]->isNextBlockAvailable(blocks)) {
-
-            const auto event = trains[0]->update(
-                step.count() / 1000.0,
-                100.0
+            logger.warning(
+                "Runtime obstruction: block " +
+                scenario.runtimeObstructionBlock +
+                " is BLOCKED"
             );
 
-            queue.push(event);
-
-            trainActive[0] = !event.completed;
+            for (std::size_t index = 0; index < trains.size(); ++index) {
+                const int trainId = trains[index]->getId();
+                if (std::find(
+                        scenario.runtimeObstructionAffectedTrainIds.begin(),
+                        scenario.runtimeObstructionAffectedTrainIds.end(),
+                        trainId
+                    ) != scenario.runtimeObstructionAffectedTrainIds.end() &&
+                    routeContainsBlock(
+                        trains[index]->getRemainingRoute(),
+                        scenario.runtimeObstructionBlock
+                    )) {
+                    needsReroute[index] = true;
+                    trains[index]->invalidateMovementAuthority(
+                        scenario.runtimeObstructionBlock
+                    );
+                }
+            }
         }
 
-        // -----------------------------------------------------
-        // 11. Move the second train first
-        // -----------------------------------------------------
+        for (std::size_t index = 0; index < trains.size(); ++index) {
+            if (!trainActive[index]) {
+                continue;
+            }
 
-        if (trains.size() > 1 &&
-            trainActive[1] &&
-            trains[1]->isNextBlockAvailable(blocks)) {
+            const int trainId = trains[index]->getId();
 
-            const auto event = trains[1]->update(
-                step.count() / 1000.0,
-                100.0
-            );
-
-            queue.push(event);
-
-            trainActive[1] = !event.completed;
-
-            if (event.completed && !train2Complete) {
-                interlocking.releaseBlocks(
-                    trains[1]->getId(),
-                    routeBlocks(routesForTrains[1])
+            if (needsReroute[index]) {
+                const auto unavailableEdges = unavailableEdgesForTrain(
+                    scenario,
+                    reservations,
+                    trainId,
+                    scenario.runtimeObstructionBlock
                 );
 
-                train2Complete = true;
+                const auto remainingRoute =
+                    trains[index]->getRemainingRoute();
+                const double positionOnEdge =
+                    trains[index]->getPositionOnEdge();
+                std::optional<Route> candidate;
+
+                if (positionOnEdge > 0.0 &&
+                    remainingRoute.size() > 1) {
+                    const auto currentBlock =
+                        remainingRoute[0] + "->" + remainingRoute[1];
+                    const auto routeIndex =
+                        trains[index]->getRouteIndex();
+
+                    if (currentBlock !=
+                            scenario.runtimeObstructionBlock &&
+                        routeIndex <
+                            routesForTrains[index].edgeDistances.size()) {
+                        const auto tail = routes.calculate(
+                            remainingRoute[1],
+                            trains[index]->getDestination(),
+                            {},
+                            unavailableEdges
+                        );
+
+                        if (tail) {
+                            Route continuousRoute;
+                            continuousRoute.nodes.push_back(
+                                remainingRoute[0]
+                            );
+                            continuousRoute.nodes.insert(
+                                continuousRoute.nodes.end(),
+                                tail->nodes.begin(),
+                                tail->nodes.end()
+                            );
+                            continuousRoute.edgeDistances.push_back(
+                                routesForTrains[index]
+                                    .edgeDistances[routeIndex]
+                            );
+                            continuousRoute.edgeDistances.insert(
+                                continuousRoute.edgeDistances.end(),
+                                tail->edgeDistances.begin(),
+                                tail->edgeDistances.end()
+                            );
+                            continuousRoute.distance =
+                                continuousRoute.edgeDistances.front() +
+                                tail->distance;
+                            candidate = std::move(continuousRoute);
+                        }
+                    }
+                } else {
+                    candidate = routes.calculate(
+                        trains[index]->getCurrentNode(),
+                        trains[index]->getDestination(),
+                        {},
+                        unavailableEdges
+                    );
+                }
+
+                if (candidate &&
+                    interlocking.authorizeReplacementRoute(
+                        trainId,
+                        *candidate,
+                        trains[index]->getCurrentNode(),
+                        trains[index]->getDestination())) {
+                    std::vector<std::string> obsolete;
+                    const auto candidateBlocks =
+                        routeBlocks(*candidate);
+                    const std::unordered_set<std::string>
+                        replacementBlocks(
+                            candidateBlocks.begin(),
+                            candidateBlocks.end()
+                        );
+                    const auto currentBlock =
+                        trains[index]->getCurrentBlock();
+                    const bool occupyingCurrentBlock =
+                        positionOnEdge > 0.0;
+
+                    for (std::size_t routeIndex = 1;
+                         routeIndex < remainingRoute.size();
+                         ++routeIndex) {
+                        const std::string block =
+                            remainingRoute[routeIndex - 1] +
+                            "->" +
+                            remainingRoute[routeIndex];
+                        const bool retainCurrentBlock =
+                            occupyingCurrentBlock &&
+                            block == currentBlock;
+
+                        if (!retainCurrentBlock &&
+                            !replacementBlocks.contains(block)) {
+                            obsolete.push_back(block);
+                        }
+                    }
+
+                    interlocking.releaseBlocks(trainId, obsolete);
+                    trains[index]->replaceRemainingRoute(*candidate);
+                    routesForTrains[index] = *candidate;
+                    routeAuthorized[index] = true;
+                    needsReroute[index] = false;
+                    reroutedForObstruction[index] = true;
+
+                    metrics.recordRouteChange();
+                    metrics.recordInterlockingConflictPrevented();
+                    logger.route(
+                        "Train " +
+                        std::to_string(trainId) +
+                        " runtime route change: " +
+                        routeText(*candidate)
+                    );
+                }
+            }
+
+            if (needsReroute[index]) {
+                continue;
+            }
+
+            if (!routeAuthorized[index]) {
+                const auto unavailableEdges = unavailableEdgesForTrain(
+                    scenario,
+                    reservations,
+                    trainId
+                );
+                const auto alternative = routes.calculate(
+                    trains[index]->getCurrentNode(),
+                    trains[index]->getDestination(),
+                    {},
+                    unavailableEdges
+                );
+
+                if (!alternative ||
+                    !interlocking.authorize(
+                        trainId,
+                        routeBlocks(*alternative))) {
+                    trains[index]->invalidateMovementAuthority(
+                        trains[index]->getCurrentBlock()
+                    );
+                    continue;
+                }
+
+                trains[index]->replaceRemainingRoute(*alternative);
+                routesForTrains[index] = *alternative;
+                routeAuthorized[index] = true;
+                metrics.recordSuccessfulReservation();
+            }
+
+            if (!trains[index]->isNextBlockAvailable(blocks)) {
+                trains[index]->invalidateMovementAuthority(
+                    trains[index]->getCurrentBlock()
+                );
+                continue;
+            }
+
+            const auto event = trains[index]->update(
+                step.count() / 1000.0,
+                reroutedForObstruction[index] ? 30.0 : 100.0
+            );
+            queue.push(event);
+
+            if (event.completed) {
+                trainActive[index] = false;
+                interlocking.release(
+                    trainId,
+                    routeBlocks(routesForTrains[index])
+                );
 
                 logger.info(
                     "Train " +
-                    std::to_string(trains[1]->getId()) +
+                    std::to_string(trainId) +
                     " released its completed route"
-                );
-            }
-        }
-
-        // -----------------------------------------------------
-        // 12. Runtime obstruction and dynamic rerouting
-        // -----------------------------------------------------
-
-        if (train2Complete &&
-            trainActive[0] &&
-            trains.size() > 1) {
-
-            if (!runtimeRerouted) {
-                // Introduce the runtime obstruction.
-                blocks.setBlocked(
-                    "A->B",
-                    true
-                );
-
-                logger.warning(
-                    "Runtime obstruction: block A->B is BLOCKED"
-                );
-
-                // Check whether the first train can enter its next block.
-                if (!trains[0]->isNextBlockAvailable(blocks)) {
-                    trains[0]->invalidateMovementAuthority(
-                        trains[0]->getCurrentBlock()
-                    );
-
-                    // Calculate an alternative route that avoids A->B.
-                    const auto candidate = routes.calculate(
-                        trains[0]->getCurrentNode(),
-                        trains[0]->getDestination(),
-                        {},
-                        {"A->B"}
-                    );
-
-                    if (candidate &&
-                        interlocking.authorizeReplacementRoute(
-                            trains[0]->getId(),
-                            *candidate,
-                            trains[0]->getCurrentNode(),
-                            trains[0]->getDestination())) {
-
-                        std::vector<std::string> obsolete;
-
-                        const auto oldRoute =
-                            trains[0]->getRemainingRoute();
-
-                        const auto candidateBlocks =
-                            routeBlocks(*candidate);
-
-                        const std::unordered_set<std::string>
-                            replacementBlocks(
-                                candidateBlocks.begin(),
-                                candidateBlocks.end()
-                            );
-
-                        // Determine which old route blocks are no
-                        // longer required, retaining the current block.
-                        for (std::size_t index = 1;
-                             index < oldRoute.size();
-                             ++index) {
-
-                            const std::string block =
-                                oldRoute[index - 1] +
-                                "->" +
-                                oldRoute[index];
-
-                            if (block !=
-                                    trains[0]->getCurrentBlock() &&
-                                !replacementBlocks.contains(block)) {
-
-                                obsolete.push_back(block);
-                            }
-                        }
-
-                        interlocking.releaseBlocks(
-                            trains[0]->getId(),
-                            obsolete
-                        );
-
-                        trains[0]->replaceRemainingRoute(
-                            *candidate
-                        );
-
-                        routesForTrains[0] = *candidate;
-
-                        runtimeRerouted = true;
-
-                        metrics.recordRouteChange();
-
-                        metrics.recordInterlockingConflictPrevented();
-
-                        logger.route(
-                            "Train 1 runtime route change: " +
-                            routeText(*candidate)
-                        );
-                    }
-                }
-            }
-
-            // -------------------------------------------------
-            // 13. Move the first train after rerouting
-            // -------------------------------------------------
-
-            if (runtimeRerouted) {
-                const bool available =
-                    trains[0]->isNextBlockAvailable(blocks);
-
-                if (!available) {
-                    std::cerr
-                        << "[DEBUG] Train 1 waiting"
-                        << " currentBlock="
-                        << trains[0]->getCurrentBlock()
-                        << " nextBlock="
-                        << trains[0]->getNextBlock()
-                        << " routeIndex="
-                        << trains[0]->getRouteIndex()
-                        << " position="
-                        << trains[0]->getPositionOnEdge()
-                        << '\n';
-
-                } else {
-                    const auto event = trains[0]->update(
-                        step.count() / 1000.0,
-                        30.0
-                    );
-
-                    queue.push(event);
-
-                    trainActive[0] = !event.completed;
-                }
-            }
-        }
-
-        // -----------------------------------------------------
-        // 14. Validate block availability for active trains
-        // -----------------------------------------------------
-
-        for (std::size_t index = 0;
-             index < trains.size();
-             ++index) {
-
-            if (trainActive[index] &&
-                !trains[index]->isNextBlockAvailable(blocks)) {
-
-                trains[index]->invalidateMovementAuthority(
-                    trains[index]->getCurrentBlock()
                 );
             }
         }
@@ -696,7 +773,7 @@ int SimulationEngine::run(
     }
 
     // ---------------------------------------------------------
-    // 15. Drain telemetry before reading completion results
+    // Drain telemetry before reading completion results
     // ---------------------------------------------------------
 
     queue.close();
@@ -715,16 +792,10 @@ int SimulationEngine::run(
         );
     }
 
-    // ---------------------------------------------------------
-    // 16. Release route reservations and count completed trains
-    // ---------------------------------------------------------
-
+    // Release any reservations still held by incomplete trains.
     int completedCount = 0;
 
-    for (std::size_t index = 0;
-         index < trains.size();
-         ++index) {
-
+    for (std::size_t index = 0; index < trains.size(); ++index) {
         if (!trainActive[index]) {
             ++completedCount;
         }
@@ -752,11 +823,7 @@ int SimulationEngine::run(
 
     std::cout
         << "System Status     : "
-        << (
-            allCompleted
-                ? "SAFE"
-                : "INCOMPLETE - NOT SAFE"
-        )
+        << metrics.systemStatus(allCompleted)
         << '\n';
 
     return executedTicks;

@@ -29,11 +29,15 @@ struct ScenarioConfig {
     std::vector<ScenarioTrain> trains;
     std::vector<ScenarioSwitch> switches;
     std::vector<std::string> blockedBlocks;
+    std::string runtimeObstructionBlock;
+    int runtimeObstructionTriggerTick{};
+    std::vector<int> runtimeObstructionAffectedTrainIds{1};
 };
 
 ScenarioConfig defaultScenario();
 ScenarioConfig followingTrainsScenario();
 ScenarioConfig switchConflictScenario();
+ScenarioConfig threeTrainScenario();
 ScenarioConfig scenarioByName(const std::string& name);
 
 #endif

@@ -5,7 +5,14 @@
 
 void BlockManager::addBlock(TrackBlock newBlock) {
     std::unique_lock lock(mutex);
-    blocks.insert_or_assign(newBlock.getId(), std::move(newBlock));
+    const auto id = newBlock.getId();
+    const bool blocked = newBlock.getState() == BlockState::BLOCKED;
+    blocks.insert_or_assign(id, std::move(newBlock));
+    if (blocked) {
+        blockedBlocks.insert(id);
+    } else {
+        blockedBlocks.erase(id);
+    }
 }
 
 TrackBlock& BlockManager::block(const std::string& id) {
@@ -23,7 +30,8 @@ const TrackBlock& BlockManager::block(const std::string& id) const {
 bool BlockManager::reserveBlock(const std::string& id, int trainId) {
     std::unique_lock lock(mutex);
     auto& selected = block(id);
-    if (selected.getState() == BlockState::BLOCKED || selected.getState() == BlockState::CLOSED ||
+    if (blockedBlocks.contains(id) || selected.getState() == BlockState::BLOCKED ||
+        selected.getState() == BlockState::CLOSED ||
         (selected.getReservedTrain() != -1 && selected.getReservedTrain() != trainId) ||
         (selected.getOccupyingTrain() != -1 && selected.getOccupyingTrain() != trainId)) return false;
     selected.setReservedTrain(trainId);
@@ -62,7 +70,8 @@ void BlockManager::releaseOccupancy(const std::string& id, int trainId) {
 bool BlockManager::isAvailable(const std::string& id, int trainId) const {
     std::shared_lock lock(mutex);
     const auto& selected = block(id);
-    return selected.getState() != BlockState::BLOCKED && selected.getState() != BlockState::CLOSED &&
+    return !blockedBlocks.contains(id) && selected.getState() != BlockState::BLOCKED &&
+           selected.getState() != BlockState::CLOSED &&
            (selected.getReservedTrain() == -1 || selected.getReservedTrain() == trainId) &&
            (selected.getOccupyingTrain() == -1 || selected.getOccupyingTrain() == trainId);
 }
@@ -70,21 +79,27 @@ void BlockManager::setBlocked(const std::string& id, bool blocked) {
     std::unique_lock lock(mutex);
     auto& selected = block(id);
     if (blocked) {
-        selected.setState(BlockState::BLOCKED);
+        blockedBlocks.insert(id);
         return;
     }
+    blockedBlocks.erase(id);
     selected.setState(selected.getOccupyingTrain() != -1 ? BlockState::OCCUPIED
                     : selected.getReservedTrain() != -1 ? BlockState::RESERVED
                     : BlockState::FREE);
 }
 bool BlockManager::isBlocked(const std::string& id) const {
     std::shared_lock lock(mutex);
-    return block(id).getState() == BlockState::BLOCKED;
+    const auto& selected = block(id);
+    return blockedBlocks.contains(id) || selected.getState() == BlockState::BLOCKED;
 }
 bool BlockManager::isOccupied(const std::string& id) const { std::shared_lock lock(mutex); return block(id).getState() == BlockState::OCCUPIED; }
 bool BlockManager::isReserved(const std::string& id) const { std::shared_lock lock(mutex); return block(id).getReservedTrain() != -1; }
 int BlockManager::getReservedTrain(const std::string& id) const { std::shared_lock lock(mutex); return block(id).getReservedTrain(); }
-BlockState BlockManager::getBlockState(const std::string& id) const { std::shared_lock lock(mutex); return block(id).getState(); }
+BlockState BlockManager::getBlockState(const std::string& id) const {
+    std::shared_lock lock(mutex);
+    const auto& selected = block(id);
+    return blockedBlocks.contains(id) ? BlockState::BLOCKED : selected.getState();
+}
 
 std::vector<std::string> BlockManager::occupiedBlocks() const {
     std::shared_lock lock(mutex);

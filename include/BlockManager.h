@@ -4,6 +4,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "TrackBlock.h"
@@ -29,6 +30,7 @@ private:
     const TrackBlock& block(const std::string& blockId) const;
     mutable std::shared_mutex mutex;
     std::unordered_map<std::string, TrackBlock> blocks;
+    std::unordered_set<std::string> blockedBlocks;
 };
 
 #endif

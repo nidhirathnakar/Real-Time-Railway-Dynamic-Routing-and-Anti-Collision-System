@@ -20,7 +20,10 @@ ScenarioConfig defaultScenario() {
         {
             {"A-switch", "A", {"B", "D"}}
         },
-        {}
+        {},
+        "A->B",
+        0,
+        {1}
     };
 }
 
@@ -43,9 +46,21 @@ ScenarioConfig switchConflictScenario() {
     return scenario;
 }
 
+ScenarioConfig threeTrainScenario() {
+    auto scenario = defaultScenario();
+    scenario.trains = {
+        {1, "A", "F", 20.0},
+        {2, "A", "F", 18.0},
+        {3, "A", "F", 16.0}
+    };
+    scenario.runtimeObstructionBlock.clear();
+    return scenario;
+}
+
 ScenarioConfig scenarioByName(const std::string& name) {
     if (name.empty() || name == "default") return defaultScenario();
     if (name == "following") return followingTrainsScenario();
     if (name == "switch-conflict") return switchConflictScenario();
+    if (name == "three-train") return threeTrainScenario();
     throw std::invalid_argument("Unknown scenario: " + name);
 }

@@ -29,6 +29,52 @@ int main() {
 	blocks.setBlocked("A->B", false);
 	assert(blocks.isAvailable("A->B", 1));
 
+	{
+		BlockManager reservationReleaseBlocks;
+		reservationReleaseBlocks.addBlock(TrackBlock("R", "A", "B", 10000, 30));
+		assert(reservationReleaseBlocks.reserveBlock("R", 1));
+		reservationReleaseBlocks.setBlocked("R", true);
+		reservationReleaseBlocks.releaseBlock("R", 1);
+		assert(reservationReleaseBlocks.isBlocked("R"));
+		assert(reservationReleaseBlocks.getBlockState("R") == BlockState::BLOCKED);
+		assert(!reservationReleaseBlocks.isAvailable("R"));
+		reservationReleaseBlocks.setBlocked("R", false);
+		assert(reservationReleaseBlocks.isAvailable("R"));
+	}
+
+	{
+		BlockManager occupancyReleaseBlocks;
+		occupancyReleaseBlocks.addBlock(TrackBlock("O", "A", "B", 10000, 30));
+		assert(occupancyReleaseBlocks.reserveBlock("O", 2));
+		assert(occupancyReleaseBlocks.occupyBlock("O", 2));
+		occupancyReleaseBlocks.setBlocked("O", true);
+		occupancyReleaseBlocks.releaseOccupancy("O", 2);
+		assert(occupancyReleaseBlocks.isBlocked("O"));
+		assert(occupancyReleaseBlocks.getBlockState("O") == BlockState::BLOCKED);
+		assert(!occupancyReleaseBlocks.isAvailable("O"));
+		occupancyReleaseBlocks.setBlocked("O", false);
+		assert(occupancyReleaseBlocks.isAvailable("O"));
+	}
+
+	{
+		BlockManager availabilityBlocks;
+		availabilityBlocks.addBlock(TrackBlock("A", "A", "B", 10000, 30));
+		assert(availabilityBlocks.reserveBlock("A", 3));
+		availabilityBlocks.setBlocked("A", true);
+		availabilityBlocks.setBlocked("A", false);
+		assert(!availabilityBlocks.isAvailable("A"));
+		availabilityBlocks.releaseBlock("A", 3);
+		assert(availabilityBlocks.isAvailable("A"));
+
+		assert(availabilityBlocks.reserveBlock("A", 4));
+		assert(availabilityBlocks.occupyBlock("A", 4));
+		availabilityBlocks.setBlocked("A", true);
+		availabilityBlocks.setBlocked("A", false);
+		assert(!availabilityBlocks.isAvailable("A"));
+		availabilityBlocks.releaseOccupancy("A", 4);
+		assert(availabilityBlocks.isAvailable("A"));
+	}
+
 	BlockManager concurrentBlocks;
 	concurrentBlocks.addBlock(TrackBlock("stress", "A", "B", 10000, 30));
 	constexpr int readerCount = 4;

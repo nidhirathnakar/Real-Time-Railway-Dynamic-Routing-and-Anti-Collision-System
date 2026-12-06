@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <iostream>
+#include <string_view>
 
 class Metrics {
 public:
@@ -25,6 +26,15 @@ public:
     int interlockingConflictPreventedCount() const { return interlockingConflictsPrevented.load(); }
     int nearMissCount() const { return nearMisses.load(); }
     int emergencyBrakeCount() const { return emergencyBrakes.load(); }
+    std::string_view systemStatus(bool allTrainsCompleted) const {
+        if (!allTrainsCompleted) {
+            return "INCOMPLETE - NOT SAFE";
+        }
+        if (collisionCount() != 0 || nearMissCount() != 0) {
+            return "NOT SAFE";
+        }
+        return "SAFE";
+    }
     void print(std::chrono::milliseconds duration) const;
 
 private:
